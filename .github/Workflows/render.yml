@@ -1,0 +1,89 @@
+
+name: Render 3D Short (Style A - 20 Parallel Runners)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run 'preview' first (~2 min, 6 key frames + 3s clip), then 'full' (20 parallel runners)"
+        required: true
+        default: "preview"
+        type: choice
+        options:
+          - preview
+          - full
+      samples:
+        description: "Cycles CPU samples (16-24 recommended with OpenImageDenoise)"
+        required: true
+        default: "20"
+
+jobs:
+  preview:
+    if: ${{ github.event.inputs.mode == 'preview' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender 4.2 LTS + Python deps
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg xz-utils libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
+          tar -xf blender-4.2.3-linux-x64.tar.xz
+          ./blender-4.2.3-linux-x64/4.2/python/bin/python3.11 -m pip install -q pillow numpy
+      - name: Render 6 Key Frames + 3s Motion Test
+        run: |
+          ./blender-4.2.3-linux-x64/blender -b -P render_scene.py -- --style A --mode preview --device CPU --samples ${{ github.event.inputs.samples }} --out-dir render_out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: style_A_preview_for_approval
+          path: render_out/
+
+  render_chunks:
+    if: ${{ github.event.inputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender 4.2 LTS + Pillow
+        run: |
+          sudo apt-get update && sudo apt-get install -y xz-utils libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1
+          wget -q https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
+          tar -xf blender-4.2.3-linux-x64.tar.xz
+          ./blender-4.2.3-linux-x64/4.2/python/bin/python3.11 -m pip install -q pillow
+      - name: Render Frame Slice (89 frames per runner)
+        run: |
+          START=$(( ${{ matrix.chunk }} * 89 + 1 ))
+          END=$(( START + 88 ))
+          if [ $END -gt 1778 ]; then END=1778; fi
+          echo "Chunk ${{ matrix.chunk }}: frames $START..$END"
+          ./blender-4.2.3-linux-x64/blender -b -P render_scene.py -- --style A --mode chunk --device CPU --samples ${{ github.event.inputs.samples }} --start $START --end $END --out-dir render_out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk_${{ matrix.chunk }}
+          path: render_out/frames/
+
+  stitch_final:
+    needs: render_chunks
+    if: ${{ github.event.inputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk_*
+          path: all_frames/
+          merge-multiple: true
+      - name: Synthesize Python SFX + Mux Final MP4 (No Captions)
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg python3-numpy
+          python3 build_sfx.py shots_config.json vo.mp3
+          ffmpeg -y -framerate 24 -i all_frames/frame_%04d.png -i build_audio/final_mix.m4a \
+            -c:v libx264 -pix_fmt yuv420p -crf 17 -preset medium -c:a copy -shortest \
+            final_style_A_short.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final_style_A_mp4
+          path: final_style_A_short.mp4
